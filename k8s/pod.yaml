@@ -1,0 +1,236 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sandbox
+  namespace: sandbox-demo
+  labels:
+    app: sandbox
+spec:
+  restartPolicy: Always
+  securityContext:
+    fsGroup: 1000
+
+  volumes:
+    - name: workspace
+      persistentVolumeClaim:
+        claimName: sandbox-workspace
+    - name: bootstrap
+      configMap:
+        name: sandbox-bootstrap
+        defaultMode: 0755
+
+  initContainers:
+    - name: clone-repo
+      image: alpine/git:latest
+      env:
+        - name: REPO_URL
+          value: https://github.com/open-mercato/open-mercato.git
+        - name: REPO_REF
+          value: main
+        - name: SEED_METADATA_FILE
+          value: /workspace/.seed-source
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -eu
+
+          mkdir -p /workspace
+          DESIRED_SEED="${REPO_URL}#${REPO_REF}"
+          CURRENT_SEED=""
+
+          if [ -f "${SEED_METADATA_FILE}" ]; then
+            CURRENT_SEED="$(cat "${SEED_METADATA_FILE}")"
+          fi
+
+          if [ "${CURRENT_SEED}" = "${DESIRED_SEED}" ] && [ -d /workspace/app/.git ]; then
+            echo "[sandbox] Workspace already initialized from ${DESIRED_SEED}. Skipping clone."
+          elif [ -f /workspace/app/.initialized ] && [ ! -d /workspace/app/.git ]; then
+            echo "[sandbox] Legacy Vite seed detected. Replacing workspace with ${DESIRED_SEED}..."
+            rm -rf /workspace/app /tmp/repo
+            git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" /workspace/app
+            printf '%s\n' "${DESIRED_SEED}" > "${SEED_METADATA_FILE}"
+            rm -f /workspace/.open-mercato-deps-installed
+            rm -f /workspace/.open-mercato-app-built
+            rm -f /workspace/.open-mercato-bootstrapped
+            rm -f /workspace/.open-mercato-runtime
+            rm -f /workspace/app/.initialized
+          elif [ ! -e /workspace/app/package.json ] && [ ! -d /workspace/app/.git ]; then
+            echo "[sandbox] Cloning ${REPO_URL}@${REPO_REF} into workspace..."
+            rm -rf /workspace/app /tmp/repo
+            git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" /workspace/app
+            printf '%s\n' "${DESIRED_SEED}" > "${SEED_METADATA_FILE}"
+            rm -f /workspace/.open-mercato-deps-installed
+            rm -f /workspace/.open-mercato-app-built
+            rm -f /workspace/.open-mercato-bootstrapped
+            rm -f /workspace/.open-mercato-runtime
+          elif [ -d /workspace/app/.git ] && [ "$(git -C /workspace/app config --get remote.origin.url || true)" = "${REPO_URL}" ]; then
+            echo "[sandbox] Existing git checkout matches ${REPO_URL}. Repairing seed metadata."
+            printf '%s\n' "${DESIRED_SEED}" > "${SEED_METADATA_FILE}"
+          else
+            echo "[sandbox] Existing workspace contents do not match the managed seed."
+            echo "[sandbox] Leaving files untouched to avoid overwriting user data."
+          fi
+
+          echo "[sandbox] Repairing workspace ownership and permissions..."
+          mkdir -p /workspace/app
+          chown -R 1000:1000 /workspace/app
+          chmod -R u+rwX,g+rwX /workspace/app
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+    - name: bootstrap-open-mercato
+      image: node:24-bookworm-slim
+      workingDir: /workspace/app
+      env:
+        - name: HOME
+          value: /root
+        - name: NPM_CONFIG_CACHE
+          value: /root/.npm
+        - name: APP_URL
+          value: http://localhost:3000
+        - name: NEXT_PUBLIC_APP_URL
+          value: http://localhost:3000
+        - name: JWT_SECRET
+          value: sandbox-dev-jwt-secret
+        - name: AUTH_SECRET
+          value: sandbox-dev-auth-secret
+        - name: AUTO_SPAWN_WORKERS
+          value: "false"
+        - name: AUTO_SPAWN_SCHEDULER
+          value: "false"
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: postgres-credentials
+              key: DATABASE_URL
+      command:
+        - /bin/sh
+        - /bootstrap/bootstrap-open-mercato.sh
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: bootstrap
+          mountPath: /bootstrap
+
+  containers:
+    - name: app
+      image: node:24-bookworm-slim
+      workingDir: /workspace/app
+      env:
+        - name: HOME
+          value: /home/node
+        - name: NPM_CONFIG_CACHE
+          value: /home/node/.npm
+        - name: APP_URL
+          value: http://localhost:3000
+        - name: NEXT_PUBLIC_APP_URL
+          value: http://localhost:3000
+        - name: JWT_SECRET
+          value: sandbox-dev-jwt-secret
+        - name: AUTH_SECRET
+          value: sandbox-dev-auth-secret
+        - name: AUTO_SPAWN_WORKERS
+          value: "false"
+        - name: AUTO_SPAWN_SCHEDULER
+          value: "false"
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: postgres-credentials
+              key: DATABASE_URL
+      command:
+        - /bin/sh
+        - /bootstrap/start-app.sh
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      ports:
+        - name: app
+          containerPort: 3000
+      startupProbe:
+        tcpSocket:
+          port: 3000
+        failureThreshold: 120
+        periodSeconds: 5
+      readinessProbe:
+        tcpSocket:
+          port: 3000
+        initialDelaySeconds: 5
+        periodSeconds: 5
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: bootstrap
+          mountPath: /bootstrap
+      resources:
+        requests:
+          cpu: 500m
+          memory: 1Gi
+        limits:
+          cpu: "2"
+          memory: 8Gi
+
+    - name: shell
+      image: sandbox-shell:dev
+      imagePullPolicy: IfNotPresent
+      workingDir: /workspace/app
+      env:
+        - name: HOME
+          value: /workspace/.home/shell
+        - name: NPM_CONFIG_CACHE
+          value: /workspace/.home/shell/.npm
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: postgres-credentials
+              key: DATABASE_URL
+      command:
+        - /bin/bash
+        - -lc
+        - |
+          mkdir -p "${HOME}"
+          echo "[sandbox] Shell sidecar ready."
+          echo "[sandbox] Codex CLI version: $(codex --version)"
+          exec sleep infinity
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+
+    - name: code-server
+      image: codercom/code-server:latest
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      args:
+        - --bind-addr
+        - 0.0.0.0:8080
+        - --auth
+        - none
+        - /workspace/app
+      ports:
+        - name: code
+          containerPort: 8080
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi

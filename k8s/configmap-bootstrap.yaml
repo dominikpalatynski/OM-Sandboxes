@@ -1,0 +1,157 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-bootstrap
+  namespace: sandbox-demo
+data:
+  bootstrap-open-mercato.sh: |
+    #!/bin/sh
+    set -eu
+
+    WORKSPACE_DIR="/workspace/app"
+    APP_ENV_FILE="${WORKSPACE_DIR}/apps/mercato/.env"
+    DEPS_MARKER="/workspace/.open-mercato-deps-installed"
+    BOOTSTRAP_MARKER="/workspace/.open-mercato-bootstrapped"
+    RUNTIME_MARKER="/workspace/.open-mercato-runtime"
+    DESIRED_RUNTIME="node24-bookworm-slim"
+
+    set_env_var() {
+      key="$1"
+      value="$2"
+      file="$3"
+
+      escaped_value=$(printf '%s' "${value}" | sed 's/[&|]/\\&/g')
+
+      if grep -q "^${key}=" "${file}"; then
+        sed -i "s|^${key}=.*|${key}=${escaped_value}|" "${file}"
+      else
+        printf '%s=%s\n' "${key}" "${value}" >> "${file}"
+      fi
+    }
+
+    echo "[sandbox] Bootstrapping Open Mercato workspace at ${WORKSPACE_DIR}"
+    mkdir -p "${WORKSPACE_DIR}"
+    cd "${WORKSPACE_DIR}"
+
+    if [ ! -f package.json ]; then
+      echo "[sandbox] package.json not found in ${WORKSPACE_DIR}"
+      echo "[sandbox] The clone initContainer did not prepare the workspace correctly."
+      exit 1
+    fi
+
+    if [ ! -f yarn.lock ]; then
+      echo "[sandbox] yarn.lock not found in ${WORKSPACE_DIR}"
+      echo "[sandbox] Expected a full Open Mercato checkout."
+      exit 1
+    fi
+
+    if [ ! -f "${WORKSPACE_DIR}/apps/mercato/.env.example" ]; then
+      echo "[sandbox] apps/mercato/.env.example not found."
+      echo "[sandbox] Workspace does not look like the Open Mercato monorepo."
+      exit 1
+    fi
+
+    if [ ! -f "${APP_ENV_FILE}" ]; then
+      echo "[sandbox] Creating apps/mercato/.env from template..."
+      cp "${WORKSPACE_DIR}/apps/mercato/.env.example" "${APP_ENV_FILE}"
+    fi
+
+    set_env_var "DATABASE_URL" "${DATABASE_URL}" "${APP_ENV_FILE}"
+    set_env_var "APP_URL" "${APP_URL:-http://localhost:3000}" "${APP_ENV_FILE}"
+    set_env_var "NEXT_PUBLIC_APP_URL" "${NEXT_PUBLIC_APP_URL:-http://localhost:3000}" "${APP_ENV_FILE}"
+    set_env_var "JWT_SECRET" "${JWT_SECRET:-sandbox-dev-jwt-secret}" "${APP_ENV_FILE}"
+    set_env_var "AUTH_SECRET" "${AUTH_SECRET:-sandbox-dev-auth-secret}" "${APP_ENV_FILE}"
+
+    CURRENT_RUNTIME=""
+    if [ -f "${RUNTIME_MARKER}" ]; then
+      CURRENT_RUNTIME="$(cat "${RUNTIME_MARKER}")"
+    fi
+
+    if [ "${CURRENT_RUNTIME}" != "${DESIRED_RUNTIME}" ]; then
+      echo "[sandbox] Runtime changed from '${CURRENT_RUNTIME:-unknown}' to '${DESIRED_RUNTIME}'. Reinstalling dependencies..."
+      rm -rf "${WORKSPACE_DIR}/node_modules" "${WORKSPACE_DIR}/apps/mercato/node_modules"
+      rm -f "${DEPS_MARKER}"
+    fi
+
+    if [ ! -f "${DEPS_MARKER}" ]; then
+      echo "[sandbox] Installing dependencies..."
+      corepack yarn install
+      touch "${DEPS_MARKER}"
+      printf '%s\n' "${DESIRED_RUNTIME}" > "${RUNTIME_MARKER}"
+    else
+      echo "[sandbox] Dependencies already installed. Skipping yarn install."
+    fi
+
+    if [ ! -f "${BOOTSTRAP_MARKER}" ]; then
+      echo "[sandbox] Running first-time Open Mercato bootstrap..."
+      corepack yarn build:packages
+      corepack yarn generate
+      corepack yarn build:packages
+      corepack yarn initialize -- --reinstall
+      touch "${BOOTSTRAP_MARKER}"
+    else
+      echo "[sandbox] Open Mercato bootstrap already completed. Skipping initialize."
+    fi
+
+    echo "[sandbox] Repairing workspace ownership and permissions after bootstrap..."
+    chown -R 1000:1000 /workspace/app
+    for path in /workspace/.open-mercato-deps-installed /workspace/.open-mercato-bootstrapped /workspace/.open-mercato-runtime /workspace/.seed-source; do
+      if [ -e "${path}" ]; then
+        chown 1000:1000 "${path}"
+      fi
+    done
+    chmod -R u+rwX,g+rwX /workspace/app
+  start-app.sh: |
+    #!/bin/sh
+    set -eu
+
+    WORKSPACE_DIR="/workspace/app"
+    APP_ENV_FILE="${WORKSPACE_DIR}/apps/mercato/.env"
+    DEPS_MARKER="/workspace/.open-mercato-deps-installed"
+    BOOTSTRAP_MARKER="/workspace/.open-mercato-bootstrapped"
+
+    echo "[sandbox] Preparing workspace at ${WORKSPACE_DIR}"
+    mkdir -p "${WORKSPACE_DIR}"
+    cd "${WORKSPACE_DIR}"
+
+    if [ ! -f package.json ]; then
+      echo "[sandbox] package.json not found in ${WORKSPACE_DIR}"
+      echo "[sandbox] The initContainer did not prepare the workspace correctly."
+      exit 1
+    fi
+
+    if [ ! -f yarn.lock ]; then
+      echo "[sandbox] yarn.lock not found in ${WORKSPACE_DIR}"
+      echo "[sandbox] Expected a full Open Mercato checkout."
+      exit 1
+    fi
+
+    if [ ! -f "${WORKSPACE_DIR}/apps/mercato/.env.example" ]; then
+      echo "[sandbox] apps/mercato/.env.example not found."
+      echo "[sandbox] Workspace does not look like the Open Mercato monorepo."
+      exit 1
+    fi
+
+    if [ ! -f "${APP_ENV_FILE}" ]; then
+      echo "[sandbox] apps/mercato/.env is missing."
+      echo "[sandbox] Bootstrap initContainer did not finish successfully."
+      exit 1
+    fi
+
+    if [ ! -f "${BOOTSTRAP_MARKER}" ]; then
+      echo "[sandbox] Bootstrap marker ${BOOTSTRAP_MARKER} is missing."
+      echo "[sandbox] Open Mercato has not been initialized yet."
+      exit 1
+    fi
+
+    if [ ! -f "${DEPS_MARKER}" ]; then
+      echo "[sandbox] Dependency marker ${DEPS_MARKER} is missing."
+      echo "[sandbox] Dependency bootstrap did not finish successfully."
+      exit 1
+    fi
+
+    echo "[sandbox] Starting Open Mercato dev runtime..."
+    cd "${WORKSPACE_DIR}/apps/mercato"
+
+    echo "[sandbox] Starting yarn dev..."
+    exec env PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 corepack yarn dev

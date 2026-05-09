@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-demo
+  labels:
+    app.kubernetes.io/name: sandbox-demo
+    sandbox.openmercato.dev/type: dev
