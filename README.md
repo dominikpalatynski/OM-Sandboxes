@@ -7,8 +7,8 @@ The MVP uses:
 - one namespace: `sandbox-demo`,
 - one shared PVC mounted into three containers,
 - one PostgreSQL instance running as a separate `StatefulSet`,
-- one `initContainer` that clones a public React/Vite template into the PVC,
-- one `app` container running a React/Vite preview from `/workspace/app`,
+- one `initContainer` that copies a prebuilt Open Mercato workspace seed into the PVC,
+- one `app` container running Open Mercato from `/workspace/app`,
 - one `shell` container with Codex CLI kept alive for interactive `kubectl exec` sessions,
 - one `code-server` container exposing VS Code in the browser,
 - local access via `kubectl port-forward`.
@@ -27,20 +27,25 @@ Optional:
 
 - `k9s`
 
-## Build Shell Image
+## Build Images
 
-The `shell` sidecar uses a local image with Codex CLI preinstalled.
+The sandbox uses two local images:
+
+- `sandbox-shell:dev` for the `shell` sidecar with Codex CLI preinstalled,
+- `sandbox-open-mercato-seed:dev` as a prebuilt Open Mercato workspace seed.
 
 Build it from the repository root:
 
 ```bash
 docker build -t sandbox-shell:dev -f images/shell/Dockerfile .
+docker build -t sandbox-open-mercato-seed:dev -f images/open-mercato-seed/Dockerfile .
 ```
 
 If you are using the `sandbox-dev` k3d cluster from this README, import the image into the cluster:
 
 ```bash
 k3d image import sandbox-shell:dev -c sandbox-dev
+k3d image import sandbox-open-mercato-seed:dev -c sandbox-dev
 ```
 
 The image installs Codex CLI with the official npm package:
@@ -80,28 +85,62 @@ Check the resources:
 kubectl -n sandbox-demo get all
 kubectl -n sandbox-demo get pvc
 kubectl -n sandbox-demo get secret postgres-credentials
-kubectl -n sandbox-demo logs pod/sandbox -c clone-repo
+kubectl -n sandbox-demo logs pod/sandbox -c seed-workspace
 kubectl -n sandbox-demo logs pod/sandbox -c app -f
 kubectl -n sandbox-demo logs statefulset/postgres
 ```
 
-The default seed source is the official Vite React template cloned from:
+The default seed source is a prebuilt image containing the `open-mercato` repository, installed dependencies, built workspace packages, and generated artifacts. The init container copies that workspace into the PVC only on first start or when the seed signature changes. Later pod restarts reuse the same PVC contents instead of resetting your workspace.
 
-- repository: `https://github.com/vitejs/vite.git`
-- ref: `main`
-- path inside repo: `packages/create-vite/template-react`
+This speeds up pod startup substantially. The sandbox runtime now starts from `mercato server dev`, so it can reuse prebuilt packages and generated artifacts instead of paying the full `yarn dev` wrapper cost on every pod start.
 
-That clone happens only on first start. The init container writes a marker file at `/workspace/app/.initialized`, so later pod restarts reuse the same PVC contents instead of resetting your workspace.
+## Runtime Mode Toggle
+
+The runtime mode is selected in [k8s/configmap-bootstrap.yaml](k8s/configmap-bootstrap.yaml):
+
+```yaml
+data:
+  app-runtime-mode: dev
+```
+
+Supported values:
+
+- `dev` starts Open Mercato with `mercato server dev`
+- `prod` runs `yarn build:app` during bootstrap and then starts Open Mercato with `mercato server start`
+
+After changing the mode, recreate the pod so the `bootstrap-open-mercato` init container picks up the new value:
+
+```bash
+kubectl apply -k k8s
+kubectl -n sandbox-demo delete pod sandbox
+kubectl apply -k k8s
+```
+
+## POC Status
+
+As of May 9, 2026, direct `yarn dev` is not a stable runtime mode for this sandbox POC.
+
+Observed behavior:
+
+- `yarn dev` repeatedly drives the pod to the memory limit and gets the `app` container killed by Kubernetes
+- the latest reproduced failure happened with a memory limit of `8Gi`
+- the container ended with `Reason: OOMKilled` and `Exit Code: 137`
+- one observed crash window was `Started: Sat, 09 May 2026 09:06:32 +0200` and `Finished: Sat, 09 May 2026 09:08:19 +0200`
+
+Because of that, the default sandbox flow should use:
+
+- `dev` mode for `mercato server dev`
+- `prod` mode for production-style startup after `yarn build:app`
 
 ## Access
 
 Preview app:
 
 ```bash
-kubectl -n sandbox-demo port-forward svc/app-service 5173:5173
+kubectl -n sandbox-demo port-forward svc/app-service 3000:3000
 ```
 
-Open [http://localhost:5173](http://localhost:5173).
+Open [http://localhost:3000](http://localhost:3000).
 
 Code server:
 
@@ -111,7 +150,7 @@ kubectl -n sandbox-demo port-forward svc/code-server-service 8080:8080
 
 Open [http://localhost:8080](http://localhost:8080).
 
-The editor should open the shared workspace at `/workspace/app`. Changes to `src/App.jsx` should hot-reload in the Vite preview.
+The editor should open the shared workspace at `/workspace/app`. Changes in the Open Mercato app should hot-reload through the dev runtime.
 
 `code-server` runs with `--auth none` in this MVP. Keep it local-only.
 
@@ -219,13 +258,15 @@ kubectl apply -f k8s/pod.yaml
 
 The workspace data stored on the PVC should remain intact.
 
-To force a fresh seed from the template repo, delete the PVC or remove `/workspace/app/.initialized` and the existing app directory from the volume before recreating the pod.
+To force a fresh seed from the seed image, delete the PVC or remove `/workspace/app` and `/workspace/.seed-source` from the volume before recreating the pod.
 
 ## Repository Layout
 
 ```txt
 sandbox-mvp/
   images/
+    open-mercato-seed/
+      Dockerfile
     shell/
       Dockerfile
   k8s/

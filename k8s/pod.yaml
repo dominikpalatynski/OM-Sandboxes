@@ -20,13 +20,12 @@ spec:
         defaultMode: 0755
 
   initContainers:
-    - name: clone-repo
-      image: alpine/git:latest
+    - name: seed-workspace
+      image: sandbox-open-mercato-seed:dev
+      imagePullPolicy: IfNotPresent
       env:
-        - name: REPO_URL
-          value: https://github.com/open-mercato/open-mercato.git
-        - name: REPO_REF
-          value: main
+        - name: SEED_SIGNATURE
+          value: https://github.com/open-mercato/open-mercato.git#main|seed-v1
         - name: SEED_METADATA_FILE
           value: /workspace/.seed-source
       command:
@@ -36,36 +35,45 @@ spec:
           set -eu
 
           mkdir -p /workspace
-          DESIRED_SEED="${REPO_URL}#${REPO_REF}"
+          DESIRED_SEED="${SEED_SIGNATURE}"
           CURRENT_SEED=""
 
           if [ -f "${SEED_METADATA_FILE}" ]; then
             CURRENT_SEED="$(cat "${SEED_METADATA_FILE}")"
           fi
 
+          copy_seed_workspace() {
+            rm -rf /workspace/app
+            mkdir -p /workspace/app
+            cp -a /seed/workspace/app/. /workspace/app/
+          }
+
+          copy_seed_markers() {
+            for path in /workspace/.open-mercato-deps-installed /workspace/.open-mercato-artifacts-ready /workspace/.open-mercato-app-built /workspace/.open-mercato-runtime; do
+              rm -f "${path}"
+            done
+
+            cp /seed/workspace/.open-mercato-deps-installed /workspace/.open-mercato-deps-installed
+            cp /seed/workspace/.open-mercato-artifacts-ready /workspace/.open-mercato-artifacts-ready
+            cp /seed/workspace/.open-mercato-runtime /workspace/.open-mercato-runtime
+            rm -f /workspace/.open-mercato-bootstrapped
+          }
+
           if [ "${CURRENT_SEED}" = "${DESIRED_SEED}" ] && [ -d /workspace/app/.git ]; then
             echo "[sandbox] Workspace already initialized from ${DESIRED_SEED}. Skipping clone."
           elif [ -f /workspace/app/.initialized ] && [ ! -d /workspace/app/.git ]; then
             echo "[sandbox] Legacy Vite seed detected. Replacing workspace with ${DESIRED_SEED}..."
-            rm -rf /workspace/app /tmp/repo
-            git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" /workspace/app
+            copy_seed_workspace
+            copy_seed_markers
             printf '%s\n' "${DESIRED_SEED}" > "${SEED_METADATA_FILE}"
-            rm -f /workspace/.open-mercato-deps-installed
-            rm -f /workspace/.open-mercato-app-built
-            rm -f /workspace/.open-mercato-bootstrapped
-            rm -f /workspace/.open-mercato-runtime
             rm -f /workspace/app/.initialized
           elif [ ! -e /workspace/app/package.json ] && [ ! -d /workspace/app/.git ]; then
-            echo "[sandbox] Cloning ${REPO_URL}@${REPO_REF} into workspace..."
-            rm -rf /workspace/app /tmp/repo
-            git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" /workspace/app
+            echo "[sandbox] Copying prebuilt Open Mercato seed into workspace..."
+            copy_seed_workspace
+            copy_seed_markers
             printf '%s\n' "${DESIRED_SEED}" > "${SEED_METADATA_FILE}"
-            rm -f /workspace/.open-mercato-deps-installed
-            rm -f /workspace/.open-mercato-app-built
-            rm -f /workspace/.open-mercato-bootstrapped
-            rm -f /workspace/.open-mercato-runtime
-          elif [ -d /workspace/app/.git ] && [ "$(git -C /workspace/app config --get remote.origin.url || true)" = "${REPO_URL}" ]; then
-            echo "[sandbox] Existing git checkout matches ${REPO_URL}. Repairing seed metadata."
+          elif [ -d /workspace/app/.git ] && [ -f /workspace/app/package.json ]; then
+            echo "[sandbox] Existing git checkout found. Repairing seed metadata without overwriting workspace."
             printf '%s\n' "${DESIRED_SEED}" > "${SEED_METADATA_FILE}"
           else
             echo "[sandbox] Existing workspace contents do not match the managed seed."
@@ -99,6 +107,11 @@ spec:
           value: "false"
         - name: AUTO_SPAWN_SCHEDULER
           value: "false"
+        - name: OM_APP_RUNTIME_MODE
+          valueFrom:
+            configMapKeyRef:
+              name: sandbox-bootstrap
+              key: app-runtime-mode
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
@@ -134,6 +147,11 @@ spec:
           value: "false"
         - name: AUTO_SPAWN_SCHEDULER
           value: "false"
+        - name: OM_APP_RUNTIME_MODE
+          valueFrom:
+            configMapKeyRef:
+              name: sandbox-bootstrap
+              key: app-runtime-mode
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
@@ -149,16 +167,6 @@ spec:
       ports:
         - name: app
           containerPort: 3000
-      startupProbe:
-        tcpSocket:
-          port: 3000
-        failureThreshold: 120
-        periodSeconds: 5
-      readinessProbe:
-        tcpSocket:
-          port: 3000
-        initialDelaySeconds: 5
-        periodSeconds: 5
       volumeMounts:
         - name: workspace
           mountPath: /workspace

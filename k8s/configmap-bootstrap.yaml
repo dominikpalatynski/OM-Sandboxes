@@ -4,6 +4,7 @@ metadata:
   name: sandbox-bootstrap
   namespace: sandbox-demo
 data:
+  app-runtime-mode: prod
   bootstrap-open-mercato.sh: |
     #!/bin/sh
     set -eu
@@ -11,9 +12,12 @@ data:
     WORKSPACE_DIR="/workspace/app"
     APP_ENV_FILE="${WORKSPACE_DIR}/apps/mercato/.env"
     DEPS_MARKER="/workspace/.open-mercato-deps-installed"
+    ARTIFACTS_MARKER="/workspace/.open-mercato-artifacts-ready"
     BOOTSTRAP_MARKER="/workspace/.open-mercato-bootstrapped"
+    PROD_BUILD_MARKER="/workspace/.open-mercato-app-built"
     RUNTIME_MARKER="/workspace/.open-mercato-runtime"
     DESIRED_RUNTIME="node24-bookworm-slim"
+    APP_RUNTIME_MODE="${OM_APP_RUNTIME_MODE:-dev}"
 
     set_env_var() {
       key="$1"
@@ -29,13 +33,23 @@ data:
       fi
     }
 
-    echo "[sandbox] Bootstrapping Open Mercato workspace at ${WORKSPACE_DIR}"
+    case "${APP_RUNTIME_MODE}" in
+      dev|prod)
+        ;;
+      *)
+        echo "[sandbox] Unsupported OM_APP_RUNTIME_MODE='${APP_RUNTIME_MODE}'."
+        echo "[sandbox] Supported values: dev, prod."
+        exit 1
+        ;;
+    esac
+
+    echo "[sandbox] Bootstrapping Open Mercato workspace at ${WORKSPACE_DIR} (mode: ${APP_RUNTIME_MODE})"
     mkdir -p "${WORKSPACE_DIR}"
     cd "${WORKSPACE_DIR}"
 
     if [ ! -f package.json ]; then
       echo "[sandbox] package.json not found in ${WORKSPACE_DIR}"
-      echo "[sandbox] The clone initContainer did not prepare the workspace correctly."
+      echo "[sandbox] The seed initContainer did not prepare the workspace correctly."
       exit 1
     fi
 
@@ -82,20 +96,36 @@ data:
       echo "[sandbox] Dependencies already installed. Skipping yarn install."
     fi
 
-    if [ ! -f "${BOOTSTRAP_MARKER}" ]; then
-      echo "[sandbox] Running first-time Open Mercato bootstrap..."
+    if [ ! -f "${ARTIFACTS_MARKER}" ]; then
+      echo "[sandbox] Building Open Mercato packages and generated artifacts..."
       corepack yarn build:packages
       corepack yarn generate
       corepack yarn build:packages
+      touch "${ARTIFACTS_MARKER}"
+    else
+      echo "[sandbox] Open Mercato packages and generated artifacts already prepared. Skipping build:packages/generate."
+    fi
+
+    if [ ! -f "${BOOTSTRAP_MARKER}" ]; then
+      echo "[sandbox] Running first-time Open Mercato bootstrap..."
       corepack yarn initialize -- --reinstall
       touch "${BOOTSTRAP_MARKER}"
     else
       echo "[sandbox] Open Mercato bootstrap already completed. Skipping initialize."
     fi
 
+    if [ "${APP_RUNTIME_MODE}" = "prod" ]; then
+      echo "[sandbox] Preparing production app build..."
+      rm -f "${PROD_BUILD_MARKER}"
+      NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=4096}" corepack yarn build:app
+      touch "${PROD_BUILD_MARKER}"
+    else
+      echo "[sandbox] Dev runtime selected. Skipping production app build."
+    fi
+
     echo "[sandbox] Repairing workspace ownership and permissions after bootstrap..."
     chown -R 1000:1000 /workspace/app
-    for path in /workspace/.open-mercato-deps-installed /workspace/.open-mercato-bootstrapped /workspace/.open-mercato-runtime /workspace/.seed-source; do
+    for path in /workspace/.open-mercato-deps-installed /workspace/.open-mercato-artifacts-ready /workspace/.open-mercato-bootstrapped /workspace/.open-mercato-app-built /workspace/.open-mercato-runtime /workspace/.seed-source; do
       if [ -e "${path}" ]; then
         chown 1000:1000 "${path}"
       fi
@@ -108,9 +138,22 @@ data:
     WORKSPACE_DIR="/workspace/app"
     APP_ENV_FILE="${WORKSPACE_DIR}/apps/mercato/.env"
     DEPS_MARKER="/workspace/.open-mercato-deps-installed"
+    ARTIFACTS_MARKER="/workspace/.open-mercato-artifacts-ready"
     BOOTSTRAP_MARKER="/workspace/.open-mercato-bootstrapped"
+    PROD_BUILD_MARKER="/workspace/.open-mercato-app-built"
+    APP_RUNTIME_MODE="${OM_APP_RUNTIME_MODE:-dev}"
 
-    echo "[sandbox] Preparing workspace at ${WORKSPACE_DIR}"
+    case "${APP_RUNTIME_MODE}" in
+      dev|prod)
+        ;;
+      *)
+        echo "[sandbox] Unsupported OM_APP_RUNTIME_MODE='${APP_RUNTIME_MODE}'."
+        echo "[sandbox] Supported values: dev, prod."
+        exit 1
+        ;;
+    esac
+
+    echo "[sandbox] Preparing workspace at ${WORKSPACE_DIR} (mode: ${APP_RUNTIME_MODE})"
     mkdir -p "${WORKSPACE_DIR}"
     cd "${WORKSPACE_DIR}"
 
@@ -150,8 +193,24 @@ data:
       exit 1
     fi
 
-    echo "[sandbox] Starting Open Mercato dev runtime..."
+    if [ ! -f "${ARTIFACTS_MARKER}" ]; then
+      echo "[sandbox] Artifact marker ${ARTIFACTS_MARKER} is missing."
+      echo "[sandbox] Open Mercato packages and generated files are not prepared yet."
+      exit 1
+    fi
+
     cd "${WORKSPACE_DIR}/apps/mercato"
 
-    echo "[sandbox] Starting yarn dev..."
-    exec env PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 corepack yarn dev
+    if [ "${APP_RUNTIME_MODE}" = "prod" ]; then
+      if [ ! -f "${PROD_BUILD_MARKER}" ]; then
+        echo "[sandbox] Production build marker ${PROD_BUILD_MARKER} is missing."
+        echo "[sandbox] Bootstrap initContainer did not finish the production app build."
+        exit 1
+      fi
+
+      echo "[sandbox] Starting Open Mercato production runtime..."
+      exec env PORT=3000 HOSTNAME=0.0.0.0 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 ../../node_modules/.bin/mercato server start
+    fi
+
+    echo "[sandbox] Starting Open Mercato dev runtime..."
+    exec env PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 ../../node_modules/.bin/mercato server dev
